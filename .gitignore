@@ -18,3 +18,7 @@ data/profile/expectations.md
 !data/profile/*.example.md
 !data/profile/.gitkeep
 data/test_jds/
+
+# jd-matcher skill — generated analysis artifacts & crawl state
+.cache/
+data/market/

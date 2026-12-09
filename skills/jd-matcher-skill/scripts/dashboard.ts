@@ -3,6 +3,22 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { exec } from "node:child_process";
 import { parseFrontmatter, normalizeUrl, normalizeKey, normalizeCompanyKey } from "./utils.ts";
+import {
+  loadAllJds,
+  buildSnapshot,
+  buildCompanyWatchlist,
+  buildDealList,
+  buildFunnel,
+  classifyJd,
+  resolveEligibilityAnchor,
+  getAnchor,
+  type Snapshot,
+  type EligibilityAnchor,
+  type CompanyWatchRow,
+  type DealRow,
+  type FunnelStage,
+  type LoadStats,
+} from "./market.ts";
 
 export interface CrawledJobSummary {
   id: string;
@@ -67,6 +83,17 @@ export interface ReportSummary {
   rejected: number;
 }
 
+export interface MarketBundle {
+  /** Which region the eligibility gate was evaluated against. */
+  anchor: { key: string; label: string; shortLabel: string; generic: boolean };
+  snapshot: Snapshot;
+  funnel: FunnelStage[];
+  watchlist: CompanyWatchRow[];
+  deals: DealRow[];
+  /** Location tags the JD body contradicts — the automated lie detector. */
+  narrowed: Array<{ company: string; title: string; url: string; evidence: string }>;
+}
+
 export interface DashboardDataBundle {
   updatedAt: string;
   stats: {
@@ -83,6 +110,42 @@ export interface DashboardDataBundle {
   matches: MatchedJobRecord[];
   rejections: RejectionRecord[];
   crawledJds: CrawledJobSummary[];
+  market?: MarketBundle;
+}
+
+/**
+ * Build the market panel from the same JD scan the dashboard already performs.
+ * Computed live (not read from data/market/*.json) so the panel can never drift
+ * out of sync with the knowledge base.
+ */
+export function buildMarketBundle(
+  jdsDir = DEFAULT_JDS_DIR,
+  anchor: EligibilityAnchor = resolveEligibilityAnchor()
+): MarketBundle {
+  const stats: LoadStats = { total: 0, agencyFiltered: 0, agencyNames: {} };
+  const jds = loadAllJds(jdsDir, { stats });
+  const snapshot = buildSnapshot(jds, stats, anchor);
+
+  const narrowed: MarketBundle["narrowed"] = [];
+  for (const jd of jds) {
+    const c = classifyJd(jd, anchor);
+    if (c.strength !== "narrowed") continue;
+    narrowed.push({ company: jd.company, title: jd.title, url: jd.url, evidence: c.evidence });
+  }
+
+  return {
+    anchor: {
+      key: anchor.key,
+      label: anchor.label,
+      shortLabel: anchor.shortLabel,
+      generic: Boolean(anchor.generic),
+    },
+    snapshot,
+    funnel: buildFunnel(jds, anchor),
+    watchlist: buildCompanyWatchlist(jds, anchor).filter((r) => r.eligible > 0).slice(0, 80),
+    deals: buildDealList(jds, anchor),
+    narrowed,
+  };
 }
 
 const DEFAULT_JDS_DIR = path.resolve(process.cwd(), "data/jds");
@@ -585,7 +648,8 @@ export function computeHistorySpan(matches: MatchedJobRecord[]): string {
  */
 export function buildDashboardDataBundle(
   matchesDir = DEFAULT_MATCHES_DIR,
-  jdsDir = DEFAULT_JDS_DIR
+  jdsDir = DEFAULT_JDS_DIR,
+  anchor: EligibilityAnchor = resolveEligibilityAnchor()
 ): DashboardDataBundle {
   const { matches, rejections, reports } = parseAllReports(matchesDir);
   const crawledJds = getAllCrawledJds(jdsDir);
@@ -596,6 +660,13 @@ export function buildDashboardDataBundle(
     ? (sortedMatches.reduce((acc, m) => acc + m.matchScore, 0) / sortedMatches.length).toFixed(1)
     : "0.0";
   const updatedAt = formatLocalDate();
+
+  let market: MarketBundle | undefined;
+  try {
+    market = buildMarketBundle(jdsDir, anchor);
+  } catch (err) {
+    console.warn("[dashboard] market bundle unavailable:", err);
+  }
 
   return {
     updatedAt,
@@ -612,6 +683,7 @@ export function buildDashboardDataBundle(
     matches: sortedMatches,
     rejections,
     crawledJds,
+    market,
   };
 }
 
@@ -622,7 +694,8 @@ export function generateDashboardHtml(
   matches: MatchedJobRecord[] = [],
   rejections: RejectionRecord[] = [],
   crawledJds: CrawledJobSummary[] = [],
-  reports: ReportSummary[] = []
+  reports: ReportSummary[] = [],
+  market?: MarketBundle
 ): string {
   const sortedMatches = [...matches].sort((a, b) => b.matchScore - a.matchScore);
   const topMatches = sortedMatches.filter((m) => m.matchScore >= 8.5).length;
@@ -630,6 +703,15 @@ export function generateDashboardHtml(
     ? (sortedMatches.reduce((acc, m) => acc + m.matchScore, 0) / sortedMatches.length).toFixed(1)
     : "0.0";
   const updatedAt = formatLocalDate();
+
+  let initialBundleMarket: MarketBundle | undefined = market;
+  if (!initialBundleMarket) {
+    try {
+      initialBundleMarket = buildMarketBundle();
+    } catch (err) {
+      console.warn("[dashboard] market bundle unavailable:", err);
+    }
+  }
 
   const initialBundle: DashboardDataBundle = {
     updatedAt,
@@ -646,6 +728,7 @@ export function generateDashboardHtml(
     matches: sortedMatches,
     rejections,
     crawledJds,
+    market: initialBundleMarket,
   };
 
   const initialBundleJson = JSON.stringify(initialBundle);
@@ -1497,6 +1580,93 @@ export function generateDashboardHtml(
     /* ---------- Views ---------- */
     .tab-view { display: none; }
     .tab-view.active { display: block; animation: viewIn 0.35s var(--ease); }
+
+    /* ---------- Market observation view ---------- */
+    .market-wrap { display: flex; flex-direction: column; gap: 20px; }
+    .market-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+    .market-note {
+      margin: -6px 0 16px;
+      font-size: 12.5px;
+      line-height: 1.65;
+      color: var(--text-2);
+      max-width: 78ch;
+    }
+    .market-note b { color: var(--text); font-weight: 600; }
+
+    .funnel-list { display: flex; flex-direction: column; gap: 12px; }
+    .funnel-row { display: grid; grid-template-columns: 210px 1fr 74px 58px; gap: 14px; align-items: center; }
+    .funnel-label { font-size: 12.5px; color: var(--text-2); letter-spacing: -0.01em; }
+    .funnel-row.is-last .funnel-label { color: var(--text); font-weight: 600; }
+    .funnel-track {
+      display: block; position: relative; height: 12px; border-radius: var(--r-pill);
+      background: rgba(20, 20, 19, 0.07); overflow: hidden;
+    }
+    [data-theme="dark"] .funnel-track { background: rgba(255, 255, 255, 0.14); }
+    .funnel-fill {
+      display: block; height: 100%; border-radius: var(--r-pill);
+      background: linear-gradient(90deg, var(--lime), var(--lime-deep));
+      transition: width 0.8s var(--ease);
+    }
+    .funnel-row.is-last .funnel-fill { background: linear-gradient(90deg, var(--apricot), var(--apricot-deep)); }
+    .funnel-count { font-family: var(--mono); font-size: 13px; font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
+    .funnel-share { font-family: var(--mono); font-size: 11.5px; color: var(--text-3); text-align: right; font-variant-numeric: tabular-nums; }
+
+    .inflow-chart { display: flex; align-items: flex-end; gap: 6px; height: 148px; padding-top: 8px; }
+    .inflow-col { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 7px; height: 100%; }
+    .inflow-bar-wrap { flex: 1; width: 100%; display: flex; align-items: flex-end; }
+    .inflow-bar {
+      width: 100%; min-height: 3px; border-radius: 6px 6px 3px 3px;
+      background: linear-gradient(180deg, var(--lime-soft), var(--lime-deep)); opacity: 0.92;
+    }
+    .inflow-bar-val { font-family: var(--mono); font-size: 9.5px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+    .inflow-bar-key { font-family: var(--mono); font-size: 9px; color: var(--text-3); letter-spacing: 0.02em; }
+
+    .signal-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .signal-tile {
+      background: var(--glass-strong); border: 1px solid var(--glass-border);
+      border-radius: var(--r-md); padding: 13px 15px;
+    }
+    .signal-tile-label { font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.09em; color: var(--text-3); }
+    .signal-tile-value { font-family: var(--mono); font-size: 20px; font-weight: 600; margin-top: 5px; font-variant-numeric: tabular-nums; }
+    .signal-tile-note { font-size: 10.5px; color: var(--text-3); margin-top: 3px; line-height: 1.4; }
+
+    .deal-list { display: flex; flex-direction: column; gap: 1px; }
+    .deal-row {
+      display: grid; grid-template-columns: 1.5fr 2.2fr 1fr 1.5fr;
+      gap: 14px; padding: 11px 14px; border-radius: var(--r-sm);
+      font-size: 12px; align-items: baseline;
+      transition: background 0.18s var(--ease);
+    }
+    .deal-row:nth-child(odd) { background: rgba(255, 255, 255, 0.42); }
+    .deal-row:hover { background: var(--glass-strong); }
+    .deal-company { font-weight: 600; letter-spacing: -0.01em; }
+    .deal-title { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .deal-title a { color: inherit; text-decoration: none; border-bottom: 1px solid transparent; }
+    .deal-title a:hover { border-bottom-color: var(--text-3); }
+    .deal-role { font-family: var(--mono); font-size: 10.5px; color: var(--text-3); }
+    .deal-signals { display: flex; flex-wrap: wrap; gap: 5px; }
+    .sig-chip {
+      font-family: var(--mono); font-size: 9.5px; letter-spacing: 0.02em;
+      padding: 2px 7px; border-radius: var(--r-pill);
+      background: rgba(242, 234, 46, 0.34); color: #4A4708;
+    }
+    .sig-chip.is-async { background: rgba(30, 130, 194, 0.16); color: #14577F; }
+    [data-theme="dark"] .sig-chip { background: rgba(242, 234, 46, 0.2); color: #EDE893; }
+    [data-theme="dark"] .sig-chip.is-async { background: rgba(30, 130, 194, 0.26); color: #9DCBEA; }
+    .deal-row.is-narrowed { grid-template-columns: 1.1fr 1.6fr 3fr; }
+    .narrowed-evidence {
+      font-family: var(--mono); font-size: 10.5px; color: var(--apricot-deep);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .market-empty { font-size: 12.5px; color: var(--text-3); padding: 18px 4px; }
+
+    @media (max-width: 1000px) {
+      .market-grid { grid-template-columns: 1fr; }
+      .funnel-row { grid-template-columns: 1fr 62px 52px; }
+      .funnel-label { grid-column: 1 / -1; }
+      .deal-row, .deal-row.is-narrowed { grid-template-columns: 1fr; gap: 5px; }
+      .signal-grid { grid-template-columns: 1fr; }
+    }
     @keyframes viewIn {
       from { opacity: 0; transform: translateY(6px); }
       to   { opacity: 1; transform: none; }
@@ -2293,6 +2463,18 @@ export function generateDashboardHtml(
         <span class="tab-label">Vetoed</span>
         <span id="badgeAudit" class="tab-badge">0</span>
       </button>
+
+      <button class="tab-btn" data-tab="market" aria-label="Market observation">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3.4 20.6h17.2"></path>
+          <path d="M6.4 20.6V13.2"></path>
+          <path d="M11 20.6V8.4"></path>
+          <path d="M15.6 20.6v-4.8"></path>
+          <path d="M20.2 20.6V4.2"></path>
+        </svg>
+        <span class="tab-label">Market</span>
+        <span id="badgeMarket" class="tab-badge">0</span>
+      </button>
     </nav>
 
     <div class="page-container">
@@ -2433,6 +2615,75 @@ export function generateDashboardHtml(
         </div>
       </section>
 
+      <!-- Tab View 5: Market Observation (eligibility lens for the candidate's region) -->
+      <section id="marketView" class="tab-view">
+        <div class="market-wrap">
+
+          <div class="audit-section">
+            <div class="audit-header">
+              <h2 class="audit-title" id="marketFunnelTitle">Eligibility funnel</h2>
+              <span id="marketFunnelBadge" class="breaking-badge ok">—</span>
+            </div>
+            <p class="market-note">
+              Every crawled JD, filtered by the gate that actually binds first: whether the posting
+              accepts candidates in <b id="marketAnchorInline">your region</b>.
+              Computed live from the knowledge base — no network, no applications.
+            </p>
+            <div id="marketFunnel" class="funnel-list"></div>
+          </div>
+
+          <div class="market-grid">
+            <div class="audit-section">
+              <div class="audit-header">
+                <h2 class="audit-title">Weekly supply</h2>
+                <span class="breaking-badge">new JDs per crawl week</span>
+              </div>
+              <div id="marketInflow" class="inflow-chart"></div>
+            </div>
+
+            <div class="audit-section">
+              <div class="audit-header">
+                <h2 class="audit-title">Signals</h2>
+                <span class="breaking-badge">payer · async · salary</span>
+              </div>
+              <div id="marketSignals" class="signal-grid"></div>
+            </div>
+          </div>
+
+          <div class="audit-section">
+            <div class="audit-header">
+              <h2 class="audit-title">Triple-gate shortlist</h2>
+              <span id="marketDealsBadge" class="breaking-badge ok">0</span>
+            </div>
+            <p class="market-note">
+              <span id="marketAnchorInline2">Region</span>-eligible <b>and</b> infra/backend/AI <b>and</b> carries a payer or async signal.
+            </p>
+            <div id="marketDeals" class="deal-list"></div>
+          </div>
+
+          <div class="audit-section">
+            <div class="audit-header">
+              <h2 class="audit-title">Employer watchlist</h2>
+              <span class="breaking-badge">persistence × eligibility × fit</span>
+            </div>
+            <div id="marketWatchlist" class="table-panel"></div>
+          </div>
+
+          <div class="audit-section">
+            <div class="audit-header">
+              <h2 class="audit-title">Location tags the JD contradicts</h2>
+              <span id="marketNarrowedBadge" class="breaking-badge">0</span>
+            </div>
+            <p class="market-note">
+              Tagged “Anywhere”, but the body demands a specific country. This is the automated
+              version of the manual re-checks each evaluation report performs.
+            </p>
+            <div id="marketNarrowed" class="deal-list"></div>
+          </div>
+
+        </div>
+      </section>
+
       <!-- Tab View 4: Veto Audit Log -->
       <section id="auditView" class="tab-view">
         <div class="audit-section">
@@ -2518,6 +2769,7 @@ ${initialBundleJson}
       const badgeCrawled = document.getElementById('badgeCrawled');
       const badgeHistory = document.getElementById('badgeHistory');
       const badgeAudit = document.getElementById('badgeAudit');
+      const badgeMarket = document.getElementById('badgeMarket');
       const auditCountBadge = document.getElementById('auditCountBadge');
       const historyCountBadge = document.getElementById('historyCountBadge');
 
@@ -2597,6 +2849,7 @@ ${initialBundleJson}
         badgeCrawled.textContent = crawled.length;
         badgeHistory.textContent = reports.length;
         badgeAudit.textContent = rejections.length;
+        if (badgeMarket) badgeMarket.textContent = db.market ? db.market.deals.length : 0;
         auditCountBadge.textContent = rejections.length + ' JDs vetoed';
 
         renderSpotlight(matches);
@@ -2889,6 +3142,171 @@ ${initialBundleJson}
       }
 
       // Render Rejections Audit View
+      // ---------- Market observation (eligibility lens) ----------
+      function renderMarket() {
+        const market = db.market;
+        const funnelEl = document.getElementById('marketFunnel');
+        const inflowEl = document.getElementById('marketInflow');
+        const signalsEl = document.getElementById('marketSignals');
+        const dealsEl = document.getElementById('marketDeals');
+        const watchEl = document.getElementById('marketWatchlist');
+        const narrowedEl = document.getElementById('marketNarrowed');
+        const funnelBadge = document.getElementById('marketFunnelBadge');
+        const dealsBadge = document.getElementById('marketDealsBadge');
+        const narrowedBadge = document.getElementById('marketNarrowedBadge');
+
+        const titleEl = document.getElementById('marketFunnelTitle');
+        const anchorInline = document.getElementById('marketAnchorInline');
+        const anchorInline2 = document.getElementById('marketAnchorInline2');
+
+        if (!market) {
+          if (titleEl) titleEl.textContent = 'Eligibility funnel';
+          if (funnelEl) funnelEl.innerHTML = '<div class="market-empty">No market data. Regenerate the dashboard to populate this view.</div>';
+          return;
+        }
+
+        // The whole panel is anchored on ONE region, resolved from
+        // data/profile/expectations.md. Never hardcode a country here.
+        const anchor = market.anchor || { label: 'your region', shortLabel: 'your region', generic: true };
+        if (titleEl) {
+          titleEl.textContent = anchor.generic
+            ? 'Location-eligibility funnel'
+            : anchor.shortLabel + '-eligibility funnel';
+        }
+        if (anchorInline) anchorInline.textContent = anchor.label;
+        if (anchorInline2) anchorInline2.textContent = anchor.generic ? 'Location' : anchor.shortLabel;
+
+        resultsCount.textContent = market.snapshot.knowledgeBase.totalJds + ' JDs analysed';
+
+        // --- funnel ---
+        const last = market.funnel[market.funnel.length - 1];
+        if (funnelBadge) {
+          funnelBadge.textContent = last.count + ' of ' + market.funnel[0].count + ' (' + (last.share * 100).toFixed(1) + '%)';
+        }
+        if (funnelEl) {
+          funnelEl.innerHTML = market.funnel.map((stage, i) => {
+            const isLast = i === market.funnel.length - 1;
+            const w = Math.max(stage.share * 100, 0.8);
+            return '\\n            <div class="funnel-row' + (isLast ? ' is-last' : '') + '">' +
+              '<span class="funnel-label">' + escapeHtml(stage.label) + '</span>' +
+              '<span class="funnel-track"><span class="funnel-fill" style="width:' + w.toFixed(2) + '%"></span></span>' +
+              '<span class="funnel-count">' + stage.count + '</span>' +
+              '<span class="funnel-share">' + (stage.share * 100).toFixed(1) + '%</span>' +
+              '</div>';
+          }).join('');
+        }
+
+        // --- weekly inflow ---
+        const weeks = Object.keys(market.snapshot.weeklyInflow || {}).sort();
+        const maxWeek = Math.max.apply(null, weeks.map(w => market.snapshot.weeklyInflow[w]).concat([1]));
+        if (inflowEl) {
+          inflowEl.innerHTML = weeks.length === 0
+            ? '<div class="market-empty">Not enough crawl history yet.</div>'
+            : weeks.map(w => {
+                const v = market.snapshot.weeklyInflow[w];
+                const h = Math.max((v / maxWeek) * 100, 2);
+                return '\\n              <div class="inflow-col" title="' + w + ': ' + v + ' JDs">' +
+                  '<span class="inflow-bar-val">' + v + '</span>' +
+                  '<span class="inflow-bar-wrap"><span class="inflow-bar" style="height:' + h.toFixed(1) + '%"></span></span>' +
+                  '<span class="inflow-bar-key">' + w.slice(5) + '</span>' +
+                  '</div>';
+              }).join('');
+        }
+
+        // --- signal tiles ---
+        if (signalsEl) {
+          const kb = market.snapshot.knowledgeBase;
+          const payer = market.snapshot.payerHints || {};
+          const asyncs = market.snapshot.asyncHints || {};
+          const totalPay = Object.keys(payer).reduce((a, k) => a + payer[k], 0);
+          const tiles = [
+            { label: 'Region-locked', value: market.snapshot.byRegion['region-locked'],
+              note: (market.snapshot.byRegion['region-locked'] / kb.totalJds * 100).toFixed(1) + '% of the base — the binding constraint' },
+            { label: 'Tags disproved by body', value: market.narrowed.length,
+              note: 'location says anywhere, body names a country' },
+            { label: 'Payer / contract signals', value: totalPay,
+              note: 'deel ' + (payer.deel || 0) + ' · eor ' + (payer.eor || 0) + ' · contractor ' + (payer['contractor-ok'] || 0) },
+            { label: 'Async / overlap wording', value: Object.keys(asyncs).reduce((a, k) => a + asyncs[k], 0),
+              note: 'async-first ' + (asyncs['async-first'] || 0) + ' · overlap ' + (asyncs['overlap-defined'] || 0) },
+            { label: 'Salary disclosed', value: market.snapshot.salary.disclosed,
+              note: (market.snapshot.salary.disclosed / kb.totalJds * 100).toFixed(1) + '% of all JDs' },
+            { label: 'Persistent employers', value: market.snapshot.persistentCompanies.length,
+              note: 'seen on more than one crawl day' },
+          ];
+          signalsEl.innerHTML = tiles.map(t =>
+            '\\n            <div class="signal-tile">' +
+              '<div class="signal-tile-label">' + escapeHtml(t.label) + '</div>' +
+              '<div class="signal-tile-value">' + t.value + '</div>' +
+              '<div class="signal-tile-note">' + escapeHtml(t.note) + '</div>' +
+            '</div>'
+          ).join('');
+        }
+
+        // --- triple-gate shortlist ---
+        if (dealsBadge) dealsBadge.textContent = market.deals.length + ' openings';
+        if (dealsEl) {
+          dealsEl.innerHTML = market.deals.length === 0
+            ? '<div class="market-empty">Nothing clears all three gates in this crawl window.</div>'
+            : market.deals.map(d => {
+                const chips = []
+                  .concat((d.payer || []).map(p => '<span class="sig-chip">' + escapeHtml(p) + '</span>'))
+                  .concat((d.asyncHints || []).map(a => '<span class="sig-chip is-async">' + escapeHtml(a) + '</span>'))
+                  .join('');
+                return '\\n              <div class="deal-row">' +
+                  '<span class="deal-company">' + escapeHtml(d.company) + '</span>' +
+                  '<span class="deal-title"><a href="' + escapeHtml(d.url) + '" target="_blank" rel="noopener">' + escapeHtml(d.title) + '</a></span>' +
+                  '<span class="deal-role">' + escapeHtml(d.roleFamily) + '</span>' +
+                  '<span class="deal-signals">' + chips + '</span>' +
+                  '</div>';
+              }).join('');
+        }
+
+        // --- watchlist ---
+        if (watchEl) {
+          const rows = market.watchlist.slice(0, 40);
+          watchEl.innerHTML = rows.length === 0
+            ? '<div class="market-empty">No employer has posted a role eligible for this region yet.</div>'
+            : '<table class="audit-table"><thead><tr>' +
+              '<th class="audit-th">#</th><th class="audit-th">Employer</th><th class="audit-th">Days</th>' +
+              '<th class="audit-th">Posts</th><th class="audit-th">CN+</th><th class="audit-th">Apply</th>' +
+              '<th class="audit-th">Region</th><th class="audit-th">Signals</th><th class="audit-th">Last seen</th>' +
+              '</tr></thead><tbody>' +
+              rows.map((r, i) => {
+                const mix = Object.entries(r.roleFamilies || {})
+                  .sort((a, b) => b[1] - a[1]).slice(0, 2)
+                  .map(kv => kv[0] + ':' + kv[1]).join(', ');
+                const sigs = (r.payer || []).concat(r.asyncHints || []).slice(0, 2)
+                  .map(x => '<span class="sig-chip">' + escapeHtml(x) + '</span>').join('');
+                return '\\n                <tr class="audit-row">' +
+                  '<td class="audit-td">' + (i + 1) + '</td>' +
+                  '<td class="audit-td" style="font-weight: 600;">' + escapeHtml(r.company) +
+                    '<div class="deal-role">' + escapeHtml(mix) + '</div></td>' +
+                  '<td class="audit-td">' + r.days + '</td>' +
+                  '<td class="audit-td">' + r.postings + '</td>' +
+                  '<td class="audit-td">' + r.eligible + '</td>' +
+                  '<td class="audit-td" style="font-weight:700">' + r.eligibleInfra + '</td>' +
+                  '<td class="audit-td"><span class="audit-reason">' + escapeHtml(r.bestRegion) + '</span></td>' +
+                  '<td class="audit-td">' + sigs + '</td>' +
+                  '<td class="audit-td" style="font-family:var(--mono);font-size:10.5px;color:var(--text-3)">' + escapeHtml(r.lastSeen) + '</td>' +
+                  '</tr>';
+              }).join('') + '</tbody></table>';
+        }
+
+        // --- narrowed tags ---
+        if (narrowedBadge) narrowedBadge.textContent = market.narrowed.length + ' tags disproved';
+        if (narrowedEl) {
+          narrowedEl.innerHTML = market.narrowed.length === 0
+            ? '<div class="market-empty">No contradicted location tags in this window.</div>'
+            : market.narrowed.map(n =>
+                '\\n              <div class="deal-row is-narrowed">' +
+                  '<span class="deal-company">' + escapeHtml(n.company) + '</span>' +
+                  '<span class="deal-title"><a href="' + escapeHtml(n.url) + '" target="_blank" rel="noopener">' + escapeHtml(n.title) + '</a></span>' +
+                  '<span class="narrowed-evidence" title="' + escapeHtml(n.evidence) + '">' + escapeHtml(n.evidence) + '</span>' +
+                  '</div>'
+              ).join('');
+        }
+      }
+
       function renderAudit() {
         const query = (searchInput.value || '').toLowerCase().trim();
         const filtered = db.rejections.filter(r => {
@@ -2935,6 +3353,10 @@ ${initialBundleJson}
           scoreFilter.style.display = 'none';
           sourceFilter.style.display = 'none';
           renderAudit();
+        } else if (currentTab === 'market') {
+          scoreFilter.style.display = 'none';
+          sourceFilter.style.display = 'none';
+          renderMarket();
         }
       }
 
@@ -2957,6 +3379,7 @@ ${initialBundleJson}
           if (currentTab === 'crawled') document.getElementById('crawledView').classList.add('active');
           if (currentTab === 'history') document.getElementById('historyView').classList.add('active');
           if (currentTab === 'audit') document.getElementById('auditView').classList.add('active');
+          if (currentTab === 'market') document.getElementById('marketView').classList.add('active');
 
           updateActiveView();
         });
@@ -3048,13 +3471,15 @@ export function openInBrowser(targetPath: string): void {
 export function runDashboard(
   matchesDir = DEFAULT_MATCHES_DIR,
   jdsDir = DEFAULT_JDS_DIR,
-  shouldOpen = false
+  shouldOpen = false,
+  anchorKey?: string
 ): { htmlPath: string; jsonPath: string; jsPath: string } {
   console.log(`[DASHBOARD] Ingesting crawled JDs from: ${jdsDir}`);
   console.log(`[DASHBOARD] Ingesting match evaluations from: ${matchesDir}`);
 
-  // Build unified dynamic dataset bundle
-  const bundle = buildDashboardDataBundle(matchesDir, jdsDir);
+  // Resolve the eligibility anchor once and thread it through everything.
+  const anchor = anchorKey ? getAnchor(anchorKey) : resolveEligibilityAnchor();
+  const bundle = buildDashboardDataBundle(matchesDir, jdsDir, anchor);
 
   fs.mkdirSync(path.dirname(DASHBOARD_OUTPUT_PATH), { recursive: true });
 
@@ -3070,7 +3495,8 @@ export function runDashboard(
     bundle.matches,
     bundle.rejections,
     bundle.crawledJds,
-    bundle.reports
+    bundle.reports,
+    bundle.market
   );
   fs.writeFileSync(DASHBOARD_OUTPUT_PATH, html, "utf-8");
 
@@ -3083,6 +3509,7 @@ export function runDashboard(
   console.log(`- Total Crawled JDs:      ${bundle.stats.totalCrawled}`);
   console.log(`- Matched Opportunities:  ${bundle.stats.totalMatched}`);
   console.log(`- Excluded JDs:           ${bundle.stats.totalVetoed}`);
+  console.log(`- Eligibility anchor:     ${anchor.label}${anchor.generic ? " (generic)" : ""}`);
 
   if (shouldOpen) {
     openInBrowser(DASHBOARD_OUTPUT_PATH);
@@ -3100,5 +3527,7 @@ const isMain =
 if (isMain) {
   const args = process.argv.slice(2);
   const shouldOpen = args.includes("--open");
-  runDashboard(DEFAULT_MATCHES_DIR, DEFAULT_JDS_DIR, shouldOpen);
+  const anchorIdx = args.indexOf("--anchor");
+  const anchorKey = anchorIdx === -1 ? undefined : args[anchorIdx + 1];
+  runDashboard(DEFAULT_MATCHES_DIR, DEFAULT_JDS_DIR, shouldOpen, anchorKey);
 }

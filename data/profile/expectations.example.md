@@ -4,6 +4,29 @@ The AI Agent strictly applies these constraints and preferences during JD filter
 
 ---
 
+## 0. Eligibility Anchor (drives the Market panel)
+
+Set this to the country/region you can legally be hired from. The dashboard's
+eligibility funnel, employer watchlist and triple-gate shortlist are all computed
+against it — nothing is hardcoded to a particular country.
+
+```
+Work location anchor: China Mainland
+```
+
+Supported values (case-insensitive, free text also works as long as it names one):
+`China Mainland` · `Singapore` · `India` · `United States` · `United Kingdom` · `EU` ·
+`Brazil` · `Nigeria` · `Philippines`.
+
+If this line is absent, the anchor is inferred from the `Job location` line below.
+If nothing names a country, the dashboard falls back to **generic mode** and only
+marks postings that say "worldwide / anywhere" as eligible — it will never silently
+assume a country for you.
+
+Override per run with `--anchor <key>` on `market.ts`.
+
+---
+
 ## 1. Hard Constraints (Strict Veto)
 - **Work Model**: Must support 100% Remote work.
 - **Geographic & Timezone Limitations**:

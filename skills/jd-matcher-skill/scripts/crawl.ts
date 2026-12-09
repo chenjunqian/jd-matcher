@@ -1,11 +1,12 @@
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { execSync } from "node:child_process";
 import * as cheerio from "cheerio";
 import { XMLParser } from "fast-xml-parser";
 import type { JobMarkdownDocument } from "./types.ts";
 import { cleanHtmlToMarkdown, saveJobDocument, slugify } from "./utils.ts";
 import { detectAgencyPlatform, type AgencyMatch } from "./agency_blocklist.ts";
+import { politeFetch, hostReport, resetRunCounters, setStrictRobots } from "./http.ts";
+import { crawlHimalayas, crawlJobicy, crawlHnWhoIsHiring } from "./sources_api.ts";
 
 const DEFAULT_DATA_DIR = path.resolve(process.cwd(), "data/jds");
 
@@ -26,32 +27,21 @@ const WORKINGNOMADS_API = "https://www.workingnomads.com/api/exposed_jobs/";
 const NODESK_RSS = "https://nodesk.co/remote-jobs/index.xml";
 
 /**
- * Robust fetch that falls back to curl if Node fetch is blocked by Cloudflare TLS fingerprints
+ * Fetch a URL through the shared politeness layer.
+ *
+ * Historically this function fell back to `curl` with a spoofed browser
+ * User-Agent, which is exactly the behaviour that gets an IP blocked. All
+ * traffic now goes through politeFetch, which sends our honest User-Agent,
+ * obeys robots.txt, throttles per host, revalidates with ETags and backs off
+ * on 429/5xx. The curl path still exists inside politeFetch, but only as a TLS
+ * fallback and with the same honest User-Agent.
  */
-export async function safeFetchText(url: string, headers: Record<string, string> = {}): Promise<string | null> {
-  try {
-    const resp = await fetch(url, { headers });
-    if (resp.ok) {
-      return await resp.text();
-    }
-  } catch {
-    // continue to fallback
-  }
-
-  // Fallback to system curl
-  try {
-    const raw = execSync(`curl -s -L --max-time 15 "${url}"`, {
-      encoding: "utf-8",
-      maxBuffer: 10 * 1024 * 1024,
-    });
-    if (raw && raw.length > 50) {
-      return raw;
-    }
-  } catch (err) {
-    console.warn(`[safeFetchText] curl fallback failed for ${url}:`, err);
-  }
-
-  return null;
+export async function safeFetchText(
+  url: string,
+  headers: Record<string, string> = {}
+): Promise<string | null> {
+  const res = await politeFetch(url, { headers });
+  return res.ok ? res.body : null;
 }
 
 /**
@@ -598,6 +588,9 @@ async function run() {
   let outDir = DEFAULT_DATA_DIR;
   let filterAgencies = true;
   let allowedAgencies: string[] = [];
+  let utc8Only = false;
+  let maxPages = 2;
+  let strictRobots = false;
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--limit" && args[i + 1]) {
@@ -617,8 +610,18 @@ async function run() {
         .map((s) => s.trim())
         .filter(Boolean);
       i++;
+    } else if (args[i] === "--utc8") {
+      utc8Only = true;
+    } else if (args[i] === "--pages" && args[i + 1]) {
+      maxPages = Math.max(1, parseInt(args[i + 1], 10) || 2);
+      i++;
+    } else if (args[i] === "--strict-robots") {
+      strictRobots = true;
     }
   }
+
+  setStrictRobots(strictRobots);
+  resetRunCounters();
 
   console.log(`[CRAWL] Starting job crawler...`);
   console.log(`[CRAWL] Target output: ${outDir}`);
@@ -626,6 +629,9 @@ async function run() {
     `[CRAWL] Mode: source=${source}, limit=${limit}, agencyFilter=${filterAgencies ? "on" : "off"}${
       allowedAgencies.length ? `, allow=${allowedAgencies.join("|")}` : ""
     }`
+  );
+  console.log(
+    `[CRAWL] Politeness: honest UA, per-host 2s interval, robots.txt ${strictRobots ? "STRICT" : "(API allowlist)"}, 60 req/host/day`
   );
 
   const allDocs: JobMarkdownDocument[] = [];
@@ -672,6 +678,29 @@ async function run() {
     allDocs.push(...docs);
   }
 
+  // --- JSON-API sources (added for source breadth; see sources_api.ts) ------
+
+  if (source === "all" || source === "himalayas") {
+    console.log(`[CRAWL] Fetching from Himalayas API${utc8Only ? " (UTC+8 only)" : ""}...`);
+    const docs = await crawlHimalayas({ limit, pages: maxPages, utcOffset: utc8Only ? 8 : undefined });
+    console.log(`[CRAWL] Himalayas fetched: ${docs.length} jobs`);
+    allDocs.push(...docs);
+  }
+
+  if (source === "all" || source === "jobicy") {
+    console.log(`[CRAWL] Fetching from Jobicy API...`);
+    const docs = await crawlJobicy(limit);
+    console.log(`[CRAWL] Jobicy fetched: ${docs.length} jobs`);
+    allDocs.push(...docs);
+  }
+
+  if (source === "all" || source === "hn" || source === "hn-hiring") {
+    console.log(`[CRAWL] Fetching from HN "Who is hiring?" (Algolia API)...`);
+    const docs = await crawlHnWhoIsHiring({ limit, pages: maxPages });
+    console.log(`[CRAWL] HN hiring fetched: ${docs.length} jobs`);
+    allDocs.push(...docs);
+  }
+
   const { jobs, filtered } = splitAgencyJobs(allDocs, { filterAgencies, allowedAgencies });
 
   for (const { doc, match } of filtered) {
@@ -699,6 +728,15 @@ async function run() {
   console.log(`- Eligible jobs:       ${jobs.length}`);
   console.log(`- Newly saved to KB:   ${savedCount}`);
   console.log(`- Skipped (duplicate): ${skippedCount}`);
+  console.log("-------------------------------------------");
+  console.log(`[CRAWL SUMMARY] Outbound requests per host this run:`);
+  for (const h of hostReport()) {
+    console.log(
+      `  ${h.host.padEnd(28)} req=${String(h.requests).padStart(3)} today=${String(h.dailyCount).padStart(3)} ${
+        h.parked ? `⛔ PARKED until ${h.blockedUntil}` : "ok"
+      }`
+    );
+  }
   console.log("===========================================");
 }
 
