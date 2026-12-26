@@ -193,7 +193,17 @@ export function normalizeUrl(rawUrl?: string): string {
   if (!rawUrl) return "";
   try {
     const u = new URL(rawUrl.trim());
-    return `${u.origin}${u.pathname}`.replace(/\/+$/, "").toLowerCase();
+    const base = `${u.origin}${u.pathname}`.replace(/\/+$/, "").toLowerCase();
+    // Hacker News item URLs encode their identity in the `id` query parameter.
+    // Dropping it collapses every "Who is hiring?" post to the same URL.
+    if (
+      /(^|\.)news\.ycombinator\.com$/i.test(u.hostname) &&
+      u.pathname.replace(/\/+$/, "") === "/item"
+    ) {
+      const id = u.searchParams.get("id");
+      if (id) return `${base}?id=${id.toLowerCase()}`;
+    }
+    return base;
   } catch {
     return rawUrl.trim().split(/[?#]/)[0].replace(/\/+$/, "").toLowerCase();
   }
