@@ -9,6 +9,7 @@ import {
   parseFrontmatter,
   saveJobDocument,
   normalizeCompanyKey,
+  normalizeUrl,
 } from "./utils.ts";
 import {
   searchJDs,
@@ -44,6 +45,18 @@ describe("Skill Utils", () => {
       "senior-full-stack-engineer-acme-inc"
     );
     expect(slugify("   ---hello   world---  ")).toBe("hello-world");
+  });
+
+  it("keeps Hacker News item IDs distinct while dropping tracking params", () => {
+    expect(normalizeUrl("https://news.ycombinator.com/item?id=50841946")).toBe(
+      "https://news.ycombinator.com/item?id=50841946"
+    );
+    expect(normalizeUrl("https://news.ycombinator.com/item?id=50841946")).not.toBe(
+      normalizeUrl("https://news.ycombinator.com/item?id=50795478")
+    );
+    expect(
+      normalizeUrl("https://weworkremotely.com/remote-jobs/acme-engineer?utm_source=rss")
+    ).toBe("https://weworkremotely.com/remote-jobs/acme-engineer");
   });
 
   it("parses year and month from dates", () => {
